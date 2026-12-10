@@ -5,20 +5,25 @@ using Avro.Generic;
 using Confluent.Kafka;
 using Confluent.SchemaRegistry;
 using Confluent.SchemaRegistry.Serdes;
+using Deployagram.ConfluentKafka;
+using Deployagram.LoggerClient;
+using Deployagram.MockHttp;
+using Deployagram.MSTest;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using RichardSzalay.MockHttp;
 
 namespace DontForget.Tests;
 
 [TestClass]
-public sealed class SuggestionProcessingTest
+public sealed class SuggestionProcessingTest : DeployagramTest
 {
     private static readonly string ExpectedEmailJson = """{"email":"vitest@nodejs.com","subject":"Don't forget to check this out!","body":"We think you've recently considered Refactoring (Fowler, Beck). The 1st edition is available in paperback!"}""";
 
     [TestMethod]
     public async Task MessageIsProcessed()
     {
-        var kafka = TestRun.Kafka;
+        var kafka = TestRun.Run.Kafka;
+        var logger = TestRun.Run.Logger!;
         var emailer = new MockHttpMessageHandler();
         var bodies = new List<string>();
         var emailerCall = emailer.When(HttpMethod.Post, DontForgetEnvironment.EmailerBaseUrl + DontForgetEnvironment.EmailPath)
@@ -29,12 +34,17 @@ public sealed class SuggestionProcessingTest
             })
             .Respond(HttpStatusCode.NoContent);
 
+        // Each record is reported to the Collector before DontForget handles it, and each Emailer call as it is made.
+        var consumerRecorder = new RecordingConsumer(logger, DontForgetEnvironment.CallerName);
+        var emailerRecorder = new MockHttpRecorder(logger, DontForgetEnvironment.CallerName, DontForgetEnvironment.EmailerName, DontForgetEnvironment.EmailerBaseUrl, emailer);
+
         await using var application = await DontForgetApplication.StartAsync(new DontForgetOptions
         {
             KafkaBrokers = kafka.BootstrapServers,
             SchemaRegistryUrl = kafka.SchemaRegistryUrl,
             EmailerBaseUrl = new Uri(DontForgetEnvironment.EmailerBaseUrl),
-            Http = new HttpClient(emailer),
+            Http = new HttpClient(emailerRecorder),
+            BeforeEachMessage = result => consumerRecorder.RecordAsync(result),
         });
 
         await WhenMessageArrivesOnKafka(kafka);
